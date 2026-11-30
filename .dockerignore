@@ -1,0 +1,7 @@
+.git
+.github
+.vscode
+**/.DS_Store
+site/node_modules
+site/.next
+site/out

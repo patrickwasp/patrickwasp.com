@@ -1,0 +1,113 @@
+# Builds patrickwasp.com and deploys it on Wasupu's Dokploy (cloud.wasupu.com).
+#
+# Pull requests only build. On main (and from workflow_dispatch, which works from a phone) the
+# nginx image (host/Dockerfile) is built for the Dokploy box (Ampere, arm64), pushed to GHCR by
+# digest, the application is pointed at that digest and deployed, and the live site is checked.
+# Dokploy pulls the private package with this run's own token, so there's no registry token to
+# keep: the image is pulled while the run lasts and stays on the box.
+#
+# Dokploy itself is set up once with scripts/dokploy-setup.mjs. Settings:
+#   variables  DOKPLOY_URL (https://cloud.wasupu.com), DOKPLOY_APPLICATION_ID,
+#              SITE_URL (https://patrickwasp.com)
+#   secret     DOKPLOY_API_KEY (copy of ops dokploy-api-token)
+name: deploy
+
+on:
+  push:
+    # dokploy: TEMPORARY, for the test deploy before cutover; remove when merging.
+    branches: [main, dokploy]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image (no push)
+        run: docker buildx build --platform linux/arm64 -f host/Dockerfile .
+
+  deploy:
+    if: github.event_name != 'pull_request' && vars.DOKPLOY_APPLICATION_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image=ghcr.io/patrickwasp/patrickwasp-site
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker buildx build --platform linux/arm64 -f host/Dockerfile --build-arg "GIT_SHA=$GITHUB_SHA" \
+            -t "$image:$GITHUB_SHA" --push --metadata-file meta.json .
+          digest=$(jq -r '."containerimage.digest"' meta.json)
+          [[ $digest =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "ref=$image@$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy on Dokploy
+        shell: bash
+        env:
+          DOKPLOY_URL: ${{ vars.DOKPLOY_URL }}
+          DOKPLOY_APPLICATION_ID: ${{ vars.DOKPLOY_APPLICATION_ID }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE: ${{ steps.image.outputs.ref }}
+        run: |
+          set -euo pipefail
+          : "${DOKPLOY_API_KEY:?secret DOKPLOY_API_KEY is not set}"
+          api() {  # route json; prints only the route on failure, never the payload
+            curl -fsS --max-time 60 -X POST "$DOKPLOY_URL/api/$1" -H "x-api-key: $DOKPLOY_API_KEY" \
+              -H 'Content-Type: application/json' --data "$2" > /dev/null \
+              || { echo "::error::Dokploy $1 failed"; exit 1; }
+          }
+          api application.saveDockerProvider \
+            "$(jq -n --arg id "$DOKPLOY_APPLICATION_ID" --arg image "$IMAGE" --arg user "$GHCR_USER" \
+              --arg token "$GHCR_TOKEN" \
+              '{applicationId: $id, dockerImage: $image, registryUrl: "ghcr.io", username: $user, password: $token}')"
+          api application.deploy \
+            "$(jq -n --arg id "$DOKPLOY_APPLICATION_ID" --arg sha "$GITHUB_SHA" '{applicationId: $id, title: $sha}')"
+          echo "deployed $IMAGE"
+
+      - name: Check the live site
+        shell: bash
+        env:
+          SITE_URL: ${{ vars.SITE_URL || 'https://patrickwasp.com' }}
+        run: |
+          set -euo pipefail
+          # Three good answers in a row: the container swap breaks a streak, so a pass can't come
+          # from the outgoing container.
+          streak=0
+          for attempt in $(seq 60); do
+            version=$(curl -fsS --max-time 10 "$SITE_URL/version.txt" 2>/dev/null || true)
+            home=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "$SITE_URL/" || true)
+            if [[ $version == "$GITHUB_SHA" && $home == 200 ]]; then
+              streak=$((streak + 1))
+              if (( streak >= 3 )); then
+                echo "live: $SITE_URL at $GITHUB_SHA"
+                echo "### Deployed $SITE_URL at \`$GITHUB_SHA\`" >> "$GITHUB_STEP_SUMMARY"
+                exit 0
+              fi
+            else
+              streak=0
+            fi
+            sleep 10
+          done
+          echo "::error::$SITE_URL did not serve $GITHUB_SHA within 10 minutes (version=${version:-none}, home=$home)"
+          exit 1
