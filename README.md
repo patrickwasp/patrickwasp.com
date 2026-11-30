@@ -53,3 +53,13 @@ Static files are output to `.next/static` ready for any hosting.
 - `pnpm build` – Create static export
 - `pnpm generate-posts` – Index all posts
 - `pnpm copy-assets` – Sync post assets to public
+
+## Deployment
+
+Pushes to `main` deploy automatically (`.github/workflows/deploy.yml`): GitHub Actions builds the
+static export into an nginx image (`host/`), pushes it to GHCR, and Wasupu's Dokploy
+(cloud.wasupu.com, project `websites`, application `patrickwasp-site`) runs it. Pull requests
+only build. `scripts/dokploy-setup.mjs` creates the Dokploy application and its domains.
+
+Mail for patrickwasp.com is separate: the MX is `mail.patrickwasp.com`, still the cPanel host.
+
